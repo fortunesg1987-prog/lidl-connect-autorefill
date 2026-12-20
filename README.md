@@ -94,26 +94,43 @@ two minutes after the latest observed use; further decreases extend the pulse.
 This detects activity sooner and gives the rate estimate more frequent samples.
 When a measured rate rounds to 0.0 MB/min, the worker omits the remaining-time
 estimate instead of logging an unhelpfully large value.
-When quota rises after a refill or provider correction, the worker clears both
-the previous rate estimate and the active pulse so the new bucket starts with a
-fresh observation window.
-The daemon also projects whether the bucket can survive one normal polling
-interval plus a configurable safety window. If that projection is risky, it
-uses the 10-second interval even if no activity pulse is active. When no recent
-use or rate-based warning exists, polling returns to the one-minute interval;
-the fixed near-empty threshold still enables 30-second polling.
+When a refill is confirmed, the worker resets its usage baseline to the new
+quota and keeps 10-second polling active for another two minutes. This captures
+consumption immediately after the refill instead of waiting a full quiet-time
+interval for the next sample. An external quota increase resets the rate
+estimate and preserves a pulse that is already active.
+The daemon projects whether the bucket can survive one normal polling interval
+plus a configurable safety window. If that runway is risky, it uses the
+10-second interval even when no activity pulse is active. The same projection
+raises the refill trigger, so the worker can request a refill before the bucket
+reaches the fixed threshold. When no recent use or rate-based warning exists,
+polling returns to the one-minute interval; the fixed near-empty threshold
+still enables 30-second polling.
 
 A pulse reacts to quota use after Lidl reports it; it cannot predict an
-unobserved download. When quota requests succeed, the one-minute quiet interval
-bounds the initial detection delay, plus request time. Transient API errors can
-extend that delay because the worker backs off before retrying. A download that
-can consume the bucket in less than the quiet interval may still exhaust it
-before the worker sees the change.
+unobserved download. Before activity is observed, the one-minute quiet interval
+bounds the initial detection delay, plus request time. During a pulse, a drop
+can still happen between 10-second readings. A burst that consumes the
+remaining quota within one interval may exhaust it before the worker sees the
+change.
 Shortening `poll_interval_seconds` narrows this blind interval at the cost of
 more Lidl requests. The defaults produce about 60 quota checks per quiet hour
-and up to 360 checks per hour while a 10-second pulse is active. Lidl does not
-publish this API for third-party integrations, so the request frequency should
-be monitored for service errors.
+and up to 360 checks per hour while a pulse or rate warning selects 10-second
+polling. Lidl does not publish this API for third-party integrations, so the
+request frequency should be monitored for service errors.
+
+When quota is below the refill threshold, the worker sends a refill request
+without a local cooldown. It makes one quota verification after
+`verification_delay_seconds`; if no increase is visible, it resumes checks at
+the fast activity interval and requests again on the next low-quota check.
+Each low-quota observation logs the elapsed time since the previous one and
+the total time refill has been needed; recovery closes and reports that
+interval. Old `refill_cooldown_seconds` and `verification_attempts` settings
+are ignored with a warning. A retry can still be delayed by a slow quota
+response, an unavailable API, or the verification delay. Removing the local
+cooldown can produce more mutation requests, and Lidl may rate-limit or change
+its unpublished API. `max_backoff_seconds` applies only when quota/API reads
+fail; it does not delay a refill retry after a low quota reading.
 
 ### Provider responses and recovery
 
@@ -396,31 +413,35 @@ activity_pulse_duration_seconds: 120
 fast_poll_safety_seconds: 60
 usage_rate_smoothing: 0.5
 verification_delay_seconds: 10
-verification_attempts: 30
-refill_cooldown_seconds: 300
 max_backoff_seconds: 1800
 token_refresh_margin_seconds: 120
 request_timeout_seconds: 30
 ```
 
 Lidl permits `CCS_92061` during the lifetime of the active refill bucket,
-including after it reaches zero. The default threshold requests the next refill
-with approximately 50 MB remaining to reduce the chance of an interruption.
+including after it reaches zero. The fixed refill threshold is 0.05 GB; the
+rate-adjusted refill trigger can request earlier when measured usage could
+consume the safety runway before the next refill is observed. An early refill
+can replace a bucket that still contains data.
 
 `poll_interval_seconds` sets the quiet-time check interval. After any observed
 quota decrease, the worker polls every `activity_poll_interval_seconds` for at
 least `activity_pulse_duration_seconds`; continued use extends the pulse. A
-rate-based runway warning also selects that faster interval. With the defaults,
-the worker checks every 60 seconds while quiet and every 10 seconds during an
-activity pulse. These readings cannot reveal a download before the next check,
-so reduce the quiet interval if a one-minute detection window is too long. More
-frequent polling means more requests to Lidl's unpublished API.
+rate-based runway warning also selects that faster interval and raises the
+refill trigger above its fixed 0.05 GB floor. With the defaults, the worker
+checks every 60 seconds while quiet and every 10 seconds during an activity
+pulse. These readings cannot reveal a download before the next check, so
+reduce the quiet interval if a one-minute detection window is too long. More
+frequent polling means more requests to Lidl's unpublished API; rate-based
+refills can also consume leftover quota earlier.
 
 The configuration format is intentionally limited to a flat YAML mapping of
 scalar values.
 
 `fast_poll_safety_seconds` is added to the normal polling interval when
-projecting future consumption. Increase it for bursty or very fast data use.
+projecting future consumption for fast polling and early refill decisions.
+Increase it for bursty or very fast data use. A larger safety window requests
+refill earlier and can leave more unused data in the old bucket.
 `usage_rate_smoothing` controls the exponential moving average: `1.0` follows
 only the latest observation, while lower values reduce short-lived spikes. The
 same values can be overridden without YAML:
@@ -430,8 +451,8 @@ same values can be overridden without YAML:
 -e LIDL_USAGE_RATE_SMOOTHING=0.5
 ```
 
-Polling intervals, pulse duration, verification delay and attempt count,
-refill cooldown, backoff limit, and request timeout must be positive integers.
+Polling intervals, pulse duration, verification delay, backoff limit, and
+request timeout must be positive integers.
 The fast-poll safety margin and token-refresh margin may be zero but not
 negative. The near-empty polling interval cannot exceed the normal interval,
 and the activity pulse interval must be shorter than the normal interval.
@@ -1024,36 +1045,58 @@ activity_pulse_duration_seconds: 120
 fast_poll_safety_seconds: 60
 usage_rate_smoothing: 0.5
 verification_delay_seconds: 10
-verification_attempts: 30
-refill_cooldown_seconds: 300
 max_backoff_seconds: 1800
 token_refresh_margin_seconds: 120
 request_timeout_seconds: 30
 ```
 
 Lidl erlaubt `CCS_92061` während der gesamten Laufzeit des aktiven
-1-GB-Daten-Pools, auch nachdem dieser null erreicht hat. Der Standardgrenzwert
-fordert die nächste Nachladung bei ungefähr 50 MB Restvolumen an, um eine
-Unterbrechung möglichst zu vermeiden.
+1-GB-Daten-Pools, auch nachdem dieser null erreicht hat. Der feste
+Nachladegrenzwert liegt bei 0,05 GB. Der ratenabhängige Auslöser kann früher
+nachladen, wenn der gemessene Verbrauch das Sicherheitsfenster voraussichtlich
+vor der nächsten sichtbaren Nachladung aufbraucht. Dadurch kann eine Nachladung
+erfolgen, obwohl im bisherigen Daten-Pool noch Volumen vorhanden ist.
 
 `poll_interval_seconds` bestimmt das Abfrageintervall bei ruhigem Daten-Pool.
 Nach jedem beobachteten Rückgang fragt der Worker mindestens
 `activity_pulse_duration_seconds` lang alle
 `activity_poll_interval_seconds` den Daten-Pool ab; weiterer Verbrauch
 verlängert die Abfragephase. Eine Warnung aus der Verbrauchsprognose aktiviert
-dieselbe schnellere Abfrage. Mit den Standardwerten wird bei Ruhe alle 60
-Sekunden und während einer Abfragephase alle 10 Sekunden geprüft. Ein Download
-kann erst erkannt werden, nachdem sich das gemeldete Datenvolumen geändert hat.
+dieselbe schnellere Abfrage und erhöht den Nachladegrenzwert über den festen
+Wert von 0,05 GB. Nach bestätigter Nachladung setzt der Worker die
+Quota-Messbasis neu und fragt weitere zwei Minuten alle 10 Sekunden ab. Mit den
+Standardwerten wird bei Ruhe alle 60 Sekunden und während einer Abfragephase
+alle 10 Sekunden geprüft. Ein Download kann erst erkannt werden, nachdem sich
+das gemeldete Datenvolumen geändert hat.
 Wenn einminütige Erkennungslücken zu lang sind, kann das Ruheintervall verkürzt
 werden. Häufigere Abfragen erzeugen mehr Anfragen an Lidls unveröffentlichte
 API.
+
+Liegt das Volumen unter dem Nachladegrenzwert, sendet der Worker ohne lokale
+Abkühlzeit eine Nachladeanfrage. Nach
+`verification_delay_seconds` prüft er das Volumen einmal. Ist keine Erhöhung
+sichtbar, fragt er im schnellen Aktivitätsintervall erneut ab und sendet bei
+weiterhin niedrigem Volumen im nächsten Zyklus eine weitere Anfrage. Jede
+Abfrage protokolliert die Zeit seit der vorherigen Beobachtung und die
+Gesamtdauer, in der eine Nachladung benötigt wurde. Bei Erholung wird dieser
+Zeitraum abgeschlossen und protokolliert. Alte Einstellungen
+`refill_cooldown_seconds` und `verification_attempts` werden mit einer Warnung
+ignoriert. Eine langsame Quota-Antwort, ein nicht erreichbarer API-Dienst oder
+die Verifizierungsverzögerung kann die nächste Anfrage weiterhin verzögern.
+Ohne lokale Abkühlzeit können mehr Mutationsanfragen gesendet werden; Lidl
+kann die unveröffentlichte API begrenzen oder ändern. `max_backoff_seconds`
+gilt nur bei fehlgeschlagenen Quota- oder API-Abfragen und verzögert keine
+Nachladeanfrage nach einem niedrigen Quota-Wert.
 
 Das Konfigurationsformat ist bewusst auf eine flache YAML-Zuordnung mit
 einfachen Werten beschränkt.
 
 `fast_poll_safety_seconds` wird bei der Verbrauchsprognose zum normalen
-Abfrageintervall addiert. Bei stark schwankendem oder sehr hohem Verbrauch kann
-der Wert erhöht werden. `usage_rate_smoothing` steuert den exponentiell
+Abfrageintervall addiert und beeinflusst sowohl schnelles Abfragen als auch
+frühe Nachladeentscheidungen. Bei stark schwankendem oder sehr hohem Verbrauch
+kann der Wert erhöht werden. Ein größerer Sicherheitspuffer lädt früher nach
+und kann mehr Restvolumen im alten Daten-Pool übriglassen.
+`usage_rate_smoothing` steuert den exponentiell
 geglätteten Mittelwert: `1.0` folgt nur der neuesten Beobachtung, kleinere Werte
 dämpfen kurzfristige Spitzen. Beide Werte lassen sich auch ohne YAML
 überschreiben:

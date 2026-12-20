@@ -109,7 +109,9 @@ class Config:
     activity_poll_interval_seconds: int = 10
     activity_pulse_duration_seconds: int = 120
     verification_delay_seconds: int = 10
-    verification_attempts: int = 30
+    verification_attempts: int = 1
+    # Legacy config key retained for compatibility; refill requests are not
+    # gated by a local cooldown anymore.
     refill_cooldown_seconds: int = 300
     max_backoff_seconds: int = 1800
     token_refresh_margin_seconds: int = 120
@@ -178,6 +180,18 @@ def load_config(path: str) -> Config:
     except TypeError as exc:
         raise ConfigError(f"Invalid configuration value: {exc}") from exc
 
+    if "refill_cooldown_seconds" in raw:
+        LOG.warning(
+            "Ignoring refill_cooldown_seconds: the worker no longer imposes "
+            "a local refill cooldown"
+        )
+    if config.verification_attempts != 1:
+        LOG.warning(
+            "Ignoring verification_attempts=%s; refill results are checked "
+            "once before returning to fast polling",
+            config.verification_attempts,
+        )
+
     integer_settings = (
         "poll_interval_seconds",
         "near_empty_poll_interval_seconds",
@@ -224,8 +238,6 @@ def load_config(path: str) -> Config:
         raise ConfigError(
             "near_empty_threshold_gb must be >= refill_threshold_gb"
         )
-    if config.verification_attempts < 1:
-        raise ConfigError("verification_attempts must be positive")
     if config.verification_delay_seconds < 1:
         raise ConfigError("verification_delay_seconds must be positive")
     if config.activity_poll_interval_seconds < 1:
@@ -238,8 +250,6 @@ def load_config(path: str) -> Config:
         raise ConfigError("activity_pulse_duration_seconds must be positive")
     if config.fast_poll_safety_seconds < 0:
         raise ConfigError("fast_poll_safety_seconds cannot be negative")
-    if config.refill_cooldown_seconds < 1:
-        raise ConfigError("refill_cooldown_seconds must be positive")
     if config.max_backoff_seconds < 1:
         raise ConfigError("max_backoff_seconds must be positive")
     if config.token_refresh_margin_seconds < 0:
@@ -586,12 +596,14 @@ class RefillDaemon:
         self.clock = clock
         self.stopping = False
         self.stop_reason = "requested_stop"
-        self.next_refill_allowed_at = 0.0
         self.failures = 0
         self.last_cycle_failed = False
         self.last_usage_observation: tuple[float, float] | None = None
         self.usage_rate_gb_per_second: float | None = None
         self.activity_pulse_until = 0.0
+        self.refill_needed_since: float | None = None
+        self.last_refill_needed_observation_at: float | None = None
+        self.refill_needed_observations = 0
         self.readiness_status: str | None = None
         self.has_been_ready = False
 
@@ -611,11 +623,23 @@ class RefillDaemon:
             return
         if consumed < 0:
             # A refill or backend correction started a new bucket.
+            pulse_was_active = now < self.activity_pulse_until
             self.usage_rate_gb_per_second = None
-            self.activity_pulse_until = 0.0
-            LOG.info(
-                "Refill bucket increased; usage-rate estimate and activity pulse reset"
-            )
+            if pulse_was_active:
+                self.activity_pulse_until = (
+                    now + self.config.activity_pulse_duration_seconds
+                )
+                LOG.info(
+                    "Refill bucket increased; usage-rate estimate reset and "
+                    "activity pulse continued for %d seconds",
+                    self.config.activity_pulse_duration_seconds,
+                )
+            else:
+                self.activity_pulse_until = 0.0
+                LOG.info(
+                    "Refill bucket increased; usage-rate estimate and expired "
+                    "activity pulse reset"
+                )
             return
         if consumed > 0:
             pulse_was_active = now < self.activity_pulse_until
@@ -658,18 +682,64 @@ class RefillDaemon:
                 "reportable precision"
             )
 
-    def _fast_poll_threshold(self) -> float:
+    def _rate_adjusted_refill_threshold(self) -> float | None:
         rate = self.usage_rate_gb_per_second
         if not rate or rate <= 0:
-            return self.config.near_empty_threshold_gb
+            return None
         lookahead = (
             self.config.poll_interval_seconds
             + self.config.fast_poll_safety_seconds
         )
-        projected = self.config.refill_threshold_gb + rate * lookahead
-        return max(self.config.near_empty_threshold_gb, projected)
+        return self.config.refill_threshold_gb + rate * lookahead
 
-    def cycle(self) -> int:
+    def _fast_poll_threshold(self) -> float:
+        refill_threshold = self._rate_adjusted_refill_threshold()
+        if refill_threshold is None:
+            return self.config.near_empty_threshold_gb
+        return max(self.config.near_empty_threshold_gb, refill_threshold)
+
+    def _record_refill_needed(
+        self, now: float, left: float, threshold: float
+    ) -> None:
+        previous_observation = self.last_refill_needed_observation_at
+        if self.refill_needed_since is None:
+            self.refill_needed_since = now
+            self.refill_needed_observations = 0
+        self.refill_needed_observations += 1
+        needed_for = max(0.0, now - self.refill_needed_since)
+        self.last_refill_needed_observation_at = now
+        if previous_observation is None:
+            LOG.warning(
+                "Refill needed: %.3f GB left is at or below the current "
+                "%.3f GB refill threshold; first observation",
+                left,
+                threshold,
+            )
+            return
+        LOG.warning(
+            "Refill still needed: quota remains below the current refill "
+            "threshold after %.1f seconds; %.1f seconds since last low-quota "
+            "observation",
+            needed_for,
+            now - previous_observation,
+        )
+
+    def _finish_refill_needed(self, now: float, outcome: str) -> None:
+        if self.refill_needed_since is None:
+            return
+        needed_for = max(0.0, now - self.refill_needed_since)
+        LOG.info(
+            "Refill-needed period lasted %.1f seconds across %d low-quota "
+            "observations; %s",
+            needed_for,
+            self.refill_needed_observations,
+            outcome,
+        )
+        self.refill_needed_since = None
+        self.last_refill_needed_observation_at = None
+        self.refill_needed_observations = 0
+
+    def cycle(self) -> float:
         self.last_cycle_failed = False
         before = self.client.refillable_bucket()
         left, maximum = _validated_quota_values(before)
@@ -680,7 +750,18 @@ class RefillDaemon:
             self.readiness_status = "ready"
             self.has_been_ready = True
 
-        if left > self.config.refill_threshold_gb:
+        rate_adjusted_refill_threshold = self._rate_adjusted_refill_threshold()
+        refill_trigger_threshold = self.config.refill_threshold_gb
+        if rate_adjusted_refill_threshold is not None:
+            refill_trigger_threshold = max(
+                refill_trigger_threshold,
+                rate_adjusted_refill_threshold,
+            )
+
+        if left > refill_trigger_threshold:
+            self._finish_refill_needed(
+                self.clock(), "rate-adjusted refill trigger no longer applies"
+            )
             self.failures = 0
             fast_poll_threshold = self._fast_poll_threshold()
             if left <= fast_poll_threshold:
@@ -716,16 +797,28 @@ class RefillDaemon:
             )
 
         now = self.clock()
-        if now < self.next_refill_allowed_at:
-            LOG.warning("Bucket is below the refill threshold; cooldown is still active")
-            return self.config.near_empty_poll_interval_seconds
+        self._record_refill_needed(now, left, refill_trigger_threshold)
 
         if self.dry_run:
             LOG.warning("Dry run: refill would be requested now")
-            self.next_refill_allowed_at = now + self.config.refill_cooldown_seconds
             return self.config.near_empty_poll_interval_seconds
 
-        LOG.warning("Bucket is below the refill threshold; requesting a 1 GB refill")
+        needed_for = max(0.0, now - self.refill_needed_since)
+        if refill_trigger_threshold > self.config.refill_threshold_gb:
+            LOG.warning(
+                "Bucket is within the rate-adjusted refill threshold "
+                "(%.3f GB <= %.3f GB); requesting a 1 GB refill after "
+                "%.1f seconds in the refill-needed state",
+                left,
+                refill_trigger_threshold,
+                needed_for,
+            )
+        else:
+            LOG.warning(
+                "Bucket is below the refill threshold; requesting a 1 GB refill "
+                "after %.1f seconds in the refill-needed state",
+                needed_for,
+            )
         try:
             status, body = self.client.request_refill()
         except CredentialsRejected:
@@ -751,52 +844,48 @@ class RefillDaemon:
                 status,
                 _safe_error(body),
             )
-        self.next_refill_allowed_at = now + self.config.refill_cooldown_seconds
-        for attempt in range(1, self.config.verification_attempts + 1):
-            self.sleep(self.config.verification_delay_seconds)
-            try:
-                after = self.client.refillable_bucket()
-                new_left, _ = _validated_quota_values(after)
-            except CredentialsRejected:
-                raise
-            except (ApiError, KeyError, TypeError, ValueError) as exc:
-                LOG.warning(
-                    "Verification check %d/%d failed: %s",
-                    attempt,
-                    self.config.verification_attempts,
-                    exc,
-                )
-                continue
-            if new_left > left:
-                LOG.info(
-                    "Quota increase observed after refill attempt at check %d/%d: "
-                    "%.3f GB; worker cannot attribute its source",
-                    attempt,
-                    self.config.verification_attempts,
-                    new_left,
-                )
-                self.failures = 0
-                return self.config.poll_interval_seconds
-            if attempt < self.config.verification_attempts:
-                LOG.info(
-                    "Refill not visible yet; verification check %d/%d",
-                    attempt,
-                    self.config.verification_attempts,
-                )
+        self.sleep(self.config.verification_delay_seconds)
+        try:
+            after = self.client.refillable_bucket()
+            new_left, _ = _validated_quota_values(after)
+        except CredentialsRejected:
+            raise
+        except (ApiError, KeyError, TypeError, ValueError) as exc:
+            LOG.warning("Immediate refill verification failed: %s", exc)
+            new_left = left
+        if new_left > left:
+            LOG.info(
+                "Quota increase observed after refill attempt: %.3f GB; "
+                "worker cannot attribute its source",
+                new_left,
+            )
+            now = self.clock()
+            self.last_usage_observation = (now, new_left)
+            self.usage_rate_gb_per_second = None
+            self.activity_pulse_until = max(
+                self.activity_pulse_until,
+                now + self.config.activity_pulse_duration_seconds,
+            )
+            self._finish_refill_needed(now, "quota increased after a refill attempt")
+            LOG.info(
+                "Reset quota baseline and continued fast polling for %d seconds "
+                "after refill",
+                self.config.activity_pulse_duration_seconds,
+            )
+            self.failures = 0
+            return self.config.activity_poll_interval_seconds
 
         self.failures += 1
-        backoff = min(
-            self.config.max_backoff_seconds,
-            self.config.refill_cooldown_seconds * (2 ** (self.failures - 1)),
-        )
-        self.next_refill_allowed_at = self.clock() + backoff
         self.last_cycle_failed = True
         LOG.error(
-            "No quota increase observed after refill attempt; next attempt "
-            "allowed in approximately %d seconds",
-            backoff,
+            "No quota increase observed after refill attempt; checking again "
+            "and retrying if still needed in approximately %d seconds",
+            self.config.activity_poll_interval_seconds,
         )
-        return min(backoff, self.config.poll_interval_seconds)
+        return min(
+            self.config.activity_poll_interval_seconds,
+            self.config.near_empty_poll_interval_seconds,
+        )
 
     def run(self, once: bool = False) -> int:
         while not self.stopping:

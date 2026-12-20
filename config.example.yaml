@@ -3,7 +3,7 @@ username_env: LIDL_USERNAME
 password_file: /run/secrets/lidl_password
 
 # Lidl permits the refill throughout the lifetime of the current 1 GB bucket.
-# Refill at 0.05 GB remaining to reduce the chance of an interruption.
+# 0.05 GB is the fixed floor; measured heavy use can request earlier.
 refill_threshold_gb: 0.05
 near_empty_threshold_gb: 0.10
 
@@ -17,9 +17,6 @@ fast_poll_safety_seconds: 60
 # 1.0 uses only the latest rate; lower values smooth short-lived spikes.
 usage_rate_smoothing: 0.5
 verification_delay_seconds: 10
-# Verify for up to five minutes because provisioning may complete after HTTP 500.
-verification_attempts: 30
-refill_cooldown_seconds: 300
 max_backoff_seconds: 1800
 token_refresh_margin_seconds: 120
 request_timeout_seconds: 30

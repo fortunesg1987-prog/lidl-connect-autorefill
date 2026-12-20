@@ -110,9 +110,6 @@ class Config:
     activity_pulse_duration_seconds: int = 120
     verification_delay_seconds: int = 10
     verification_attempts: int = 1
-    # Legacy config key retained for compatibility; refill requests are not
-    # gated by a local cooldown anymore.
-    refill_cooldown_seconds: int = 300
     max_backoff_seconds: int = 1800
     token_refresh_margin_seconds: int = 120
     request_timeout_seconds: int = 30
@@ -191,7 +188,6 @@ def load_config(path: str) -> Config:
             "once before returning to fast polling",
             config.verification_attempts,
         )
-
     integer_settings = (
         "poll_interval_seconds",
         "near_empty_poll_interval_seconds",
@@ -200,7 +196,6 @@ def load_config(path: str) -> Config:
         "activity_pulse_duration_seconds",
         "verification_delay_seconds",
         "verification_attempts",
-        "refill_cooldown_seconds",
         "max_backoff_seconds",
         "token_refresh_margin_seconds",
         "request_timeout_seconds",
@@ -845,13 +840,15 @@ class RefillDaemon:
                 _safe_error(body),
             )
         self.sleep(self.config.verification_delay_seconds)
+        verified_quota = False
         try:
             after = self.client.refillable_bucket()
             new_left, _ = _validated_quota_values(after)
+            verified_quota = True
         except CredentialsRejected:
             raise
         except (ApiError, KeyError, TypeError, ValueError) as exc:
-            LOG.warning("Immediate refill verification failed: %s", exc)
+            LOG.warning("Refill verification check failed: %s", exc)
             new_left = left
         if new_left > left:
             LOG.info(
@@ -874,18 +871,19 @@ class RefillDaemon:
             )
             self.failures = 0
             return self.config.activity_poll_interval_seconds
-
         self.failures += 1
         self.last_cycle_failed = True
-        LOG.error(
-            "No quota increase observed after refill attempt; checking again "
-            "and retrying if still needed in approximately %d seconds",
-            self.config.activity_poll_interval_seconds,
-        )
-        return min(
-            self.config.activity_poll_interval_seconds,
-            self.config.near_empty_poll_interval_seconds,
-        )
+        if verified_quota:
+            LOG.error(
+                "No quota increase observed after refill attempt; rechecking "
+                "immediately and retrying if the active trigger still applies"
+            )
+        else:
+            LOG.error(
+                "Could not verify quota after refill attempt; rechecking "
+                "immediately and retrying if the active trigger still applies"
+            )
+        return 0.0
 
     def run(self, once: bool = False) -> int:
         while not self.stopping:

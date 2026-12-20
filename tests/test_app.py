@@ -47,8 +47,7 @@ def config(**changes):
     values = dict(
         username="49123",
         password="secret",
-        verification_delay_seconds=0,
-        verification_attempts=1,
+        verification_delay_seconds=1,
     )
     values.update(changes)
     return Config(**values)
@@ -126,7 +125,7 @@ class DaemonTests(unittest.TestCase):
         clock.now = 180
         self.assertEqual(daemon.cycle(), 60)
 
-    def test_quota_increase_resets_rate_and_activity_pulse(self):
+    def test_quota_increase_resets_rate_and_preserves_active_pulse(self):
         clock = FakeClock()
         client = FakeClient([
             {"left": 0.80, "max": 1},
@@ -145,14 +144,17 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual(daemon.cycle(), 10)
         self.assertGreater(daemon.activity_pulse_until, clock.now)
         clock.now = 70
-        self.assertEqual(daemon.cycle(), 60)
+        self.assertEqual(daemon.cycle(), 10)
         self.assertIsNone(daemon.usage_rate_gb_per_second)
-        self.assertEqual(daemon.activity_pulse_until, 0.0)
+        self.assertGreater(daemon.activity_pulse_until, clock.now)
 
-    def test_usage_rate_enables_fast_poll_before_fixed_threshold(self):
+    def test_rate_adjusted_threshold_triggers_refill_early(self):
         clock = FakeClock()
         client = FakeClient([
             {"left": 0.30, "max": 1},
+            {"left": 0.13, "max": 1},
+            {"left": 0.13, "max": 1},
+            {"left": 0.13, "max": 1},
             {"left": 0.13, "max": 1},
         ])
         daemon = RefillDaemon(
@@ -164,10 +166,14 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual(daemon.cycle(), 60)
         clock.now = 60
         with self.assertLogs("lidl-autorefill", level="INFO") as logs:
-            self.assertEqual(daemon.cycle(), 10)
+            self.assertEqual(daemon.cycle(), 0)
         output = "\n".join(logs.output)
         self.assertIn("Usage rate:", output)
-        self.assertIn("Fast polling active", output)
+        self.assertIn("rate-adjusted refill threshold", output)
+        self.assertEqual(client.refills, 1)
+        clock.now = 70
+        self.assertEqual(daemon.cycle(), 0)
+        self.assertEqual(client.refills, 2)
 
     def test_verifies_success_despite_http_500(self):
         client = FakeClient([
@@ -175,7 +181,7 @@ class DaemonTests(unittest.TestCase):
             {"left": 1, "max": 1},
         ])
         daemon = RefillDaemon(config(), client, sleep=lambda _: None)
-        self.assertEqual(daemon.cycle(), 60)
+        self.assertEqual(daemon.cycle(), 10)
         self.assertEqual(client.refills, 1)
         self.assertEqual(daemon.failures, 0)
 
@@ -186,22 +192,156 @@ class DaemonTests(unittest.TestCase):
             {"left": 0.99, "max": 1},
         ])
         daemon = RefillDaemon(
-            config(verification_attempts=2),
+            config(),
             client,
             sleep=lambda _: None,
+            clock=FakeClock(),
         )
+        self.assertEqual(daemon.cycle(), 0)
+        daemon.clock.now = 10
         self.assertEqual(daemon.cycle(), 60)
         self.assertEqual(client.refills, 1)
         self.assertEqual(daemon.failures, 0)
 
-    def test_unverified_refill_enters_backoff(self):
+    def test_unverified_refill_retries_on_next_low_quota_cycle(self):
         client = FakeClient([
+            {"left": 0, "max": 1},
+            {"left": 0, "max": 1},
             {"left": 0, "max": 1},
             {"left": 0, "max": 1},
         ])
         daemon = RefillDaemon(config(), client, sleep=lambda _: None)
-        self.assertEqual(daemon.cycle(), 60)
+        self.assertEqual(daemon.cycle(), 0)
         self.assertEqual(daemon.failures, 1)
+        self.assertEqual(client.refills, 1)
+
+        self.assertEqual(daemon.cycle(), 0)
+        self.assertEqual(daemon.failures, 2)
+        self.assertEqual(client.refills, 2)
+
+    def test_failed_quota_read_does_not_delay_next_refill_attempt(self):
+        class VerificationReadFailsOnce:
+            def __init__(self):
+                self.reads = 0
+                self.refills = 0
+
+            def refillable_bucket(self):
+                self.reads += 1
+                if self.reads == 2:
+                    raise ApiError(503, "temporarily unavailable")
+                return {"left": 0, "max": 1}
+
+            def request_refill(self):
+                self.refills += 1
+                return 500, {}
+
+        clock = FakeClock()
+
+        def sleep(seconds):
+            clock.now += seconds
+
+        client = VerificationReadFailsOnce()
+        daemon = RefillDaemon(
+            config(),
+            client,
+            sleep=sleep,
+            clock=clock,
+        )
+
+        with self.assertLogs("lidl-autorefill", level="ERROR") as logs:
+            self.assertEqual(daemon.cycle(), 0)
+        self.assertIn("Could not verify quota", "\n".join(logs.output))
+        self.assertNotIn("No quota increase observed", "\n".join(logs.output))
+        self.assertTrue(daemon.last_cycle_failed)
+        self.assertEqual(client.refills, 1)
+
+        clock.now = 2
+        self.assertEqual(daemon.cycle(), 0)
+        self.assertEqual(client.refills, 2)
+
+    def test_delayed_refill_can_be_confirmed_after_fast_retries(self):
+        clock = FakeClock()
+        client = FakeClient([
+            {"left": 0.0, "max": 1},
+            {"left": 0.0, "max": 1},
+            {"left": 0.0, "max": 1},
+            {"left": 0.0, "max": 1},
+            {"left": 0.0, "max": 1},
+            {"left": 1.0, "max": 1},
+        ])
+        daemon = RefillDaemon(
+            config(verification_delay_seconds=10),
+            client,
+            sleep=lambda seconds: setattr(clock, "now", clock.now + seconds),
+            clock=clock,
+        )
+
+        self.assertEqual(daemon.cycle(), 0)
+        self.assertEqual(client.refills, 1)
+        self.assertEqual(daemon.cycle(), 0)
+        self.assertEqual(client.refills, 2)
+        self.assertEqual(daemon.cycle(), 10)
+        self.assertEqual(client.refills, 3)
+        self.assertEqual(daemon.last_usage_observation, (30, 1.0))
+        self.assertGreater(daemon.activity_pulse_until, clock.now)
+
+    def test_run_retries_after_verification_without_an_extra_wait(self):
+        clock = FakeClock()
+        client = FakeClient([
+            {"left": 0, "max": 1},
+            {"left": 0, "max": 1},
+            {"left": 0, "max": 1},
+            {"left": 1, "max": 1},
+        ])
+        daemon_holder = {}
+        sleep_calls = []
+
+        def sleep(seconds):
+            sleep_calls.append(seconds)
+            clock.now += seconds
+            if len(sleep_calls) == 3:
+                daemon_holder["daemon"].stop()
+
+        daemon = RefillDaemon(
+            config(verification_delay_seconds=1),
+            client,
+            sleep=sleep,
+            clock=clock,
+        )
+        daemon_holder["daemon"] = daemon
+
+        with patch("app._emit_event"):
+            self.assertEqual(daemon.run(), 0)
+        self.assertEqual(client.refills, 2)
+        self.assertEqual(sleep_calls, [1, 1, 1])
+
+    def test_confirmed_refill_starts_fast_pulse_from_new_quota_baseline(self):
+        clock = FakeClock()
+        client = FakeClient([
+            {"left": 0, "max": 1},
+            {"left": 1, "max": 1},
+            {"left": 0.99, "max": 1},
+        ])
+
+        def sleep(seconds):
+            clock.now += seconds
+
+        daemon = RefillDaemon(
+            config(verification_delay_seconds=10),
+            client,
+            sleep=sleep,
+            clock=clock,
+        )
+
+        self.assertEqual(daemon.cycle(), 10)
+        self.assertEqual(daemon.last_usage_observation, (10, 1.0))
+        self.assertEqual(daemon.usage_rate_gb_per_second, None)
+        self.assertEqual(daemon.activity_pulse_until, 130)
+
+        clock.now = 20
+        self.assertEqual(daemon.cycle(), 10)
+        self.assertEqual(daemon.last_usage_observation, (20, 0.99))
+        self.assertAlmostEqual(daemon.usage_rate_gb_per_second, 0.001)
 
     def test_once_returns_failure_when_refill_is_unverified(self):
         client = FakeClient([
@@ -303,12 +443,16 @@ class DaemonTests(unittest.TestCase):
     def test_wait_loop_does_not_sleep_after_deadline_race(self):
         class JumpingClock:
             def __init__(self):
-                self.values = iter((0, 0, 0, 1, 61))
+                self.calls = 0
 
             def __call__(self):
-                return next(self.values)
+                self.calls += 1
+                if self.calls >= 5:
+                    daemon_holder["daemon"].stop()
+                    return 61
+                return 0
 
-        client = FakeClient([{"left": 0.5, "max": 1}])
+        client = FakeClient([{"left": 0.5, "max": 1}] * 3)
         daemon_holder = {}
         sleeps = []
 
@@ -327,7 +471,7 @@ class DaemonTests(unittest.TestCase):
 
         with patch("app._emit_event"), patch("app.random.uniform", return_value=1.0):
             self.assertEqual(daemon.run(), 0)
-        self.assertEqual(sleeps, [1.0])
+        self.assertEqual(sleeps, [])
 
     def test_dry_run_never_mutates(self):
         client = FakeClient([{"left": 0, "max": 1}])
@@ -346,8 +490,6 @@ class ConfigTests(unittest.TestCase):
             ("activity_poll_interval_seconds", "60"),
             ("activity_pulse_duration_seconds", "0"),
             ("verification_delay_seconds", "0"),
-            ("verification_attempts", "0"),
-            ("refill_cooldown_seconds", "0"),
             ("max_backoff_seconds", "0"),
             ("token_refresh_margin_seconds", "-1"),
             ("request_timeout_seconds", "0"),
@@ -365,6 +507,21 @@ class ConfigTests(unittest.TestCase):
                     )
                     with self.assertRaises(ConfigError):
                         load_config(str(cfg))
+
+    def test_legacy_refill_cooldown_setting_is_ignored(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = Path(directory) / "config.yaml"
+            cfg.write_text(
+                "username: 015551234567\npassword: secret\n"
+                "refill_cooldown_seconds: 300\nverification_attempts: 6\n",
+                encoding="utf-8",
+            )
+            with self.assertLogs("lidl-autorefill", level="WARNING") as logs:
+                loaded = load_config(str(cfg))
+        self.assertIn("no longer imposes a local refill cooldown", "\n".join(logs.output))
+        self.assertIn("Ignoring verification_attempts=6", "\n".join(logs.output))
+        self.assertFalse(hasattr(loaded, "refill_cooldown_seconds"))
+        self.assertEqual(loaded.verification_attempts, 6)
 
     def test_environment_overrides_rate_settings(self):
         with tempfile.TemporaryDirectory() as directory:

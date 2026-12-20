@@ -60,8 +60,9 @@ The control loop is deterministic:
 4. Poll every minute while usage is quiet. An observed quota decrease starts
    10-second activity pulses; near depletion or a rate-based warning also
    increases polling frequency.
-5. At or below the configured threshold (0.05 GB by default), execute
-   `bookTariffOptionsDirect` with tariff option `CCS_92061`.
+5. At the fixed threshold (0.05 GB by default), or an earlier rate-adjusted
+   threshold during measured heavy use, execute `bookTariffOptionsDirect`
+   with tariff option `CCS_92061`.
 6. Query `consumptions` again to see whether the refillable bucket recovered.
 
 ### Account access and actions
@@ -119,18 +120,26 @@ and up to 360 checks per hour while a pulse or rate warning selects 10-second
 polling. Lidl does not publish this API for third-party integrations, so the
 request frequency should be monitored for service errors.
 
-When quota is below the refill threshold, the worker sends a refill request
-without a local cooldown. It makes one quota verification after
-`verification_delay_seconds`; if no increase is visible, it resumes checks at
-the fast activity interval and requests again on the next low-quota check.
+When quota reaches the active refill trigger (the fixed threshold or a higher
+rate-adjusted threshold), the worker sends a refill request and checks quota
+after `verification_delay_seconds`. If quota has not increased, it checks
+again on the next low-quota cycle and sends another request if the active
+trigger still applies. The next cycle starts immediately after a failed
+verification; with the default 10-second verification delay, request attempts
+are roughly 10 seconds apart plus API time. There is no local refill cooldown
+or in-memory gate between requests. Lidl can take tens of seconds to expose a
+refill, so several mutations may be sent before the first result appears. The
+worker cannot distinguish a delayed accepted request from one that failed or
+was lost. This keeps refill attempts going during heavy use, with the risk of
+duplicate mutations and provider rate-limiting.
 Each low-quota observation logs the elapsed time since the previous one and
 the total time refill has been needed; recovery closes and reports that
-interval. Old `refill_cooldown_seconds` and `verification_attempts` settings
-are ignored with a warning. A retry can still be delayed by a slow quota
-response, an unavailable API, or the verification delay. Removing the local
-cooldown can produce more mutation requests, and Lidl may rate-limit or change
-its unpublished API. `max_backoff_seconds` applies only when quota/API reads
-fail; it does not delay a refill retry after a low quota reading.
+interval. Old `refill_cooldown_seconds` settings are ignored with a warning;
+non-default `verification_attempts` values are also ignored with a warning. A
+failed immediate verification read returns to the next fast polling cycle.
+Errors from ordinary polling cycles use
+exponential backoff capped by `max_backoff_seconds`. Lidl may rate-limit or
+change its unpublished API.
 
 ### Provider responses and recovery
 
@@ -1072,21 +1081,28 @@ Wenn einminütige Erkennungslücken zu lang sind, kann das Ruheintervall verkür
 werden. Häufigere Abfragen erzeugen mehr Anfragen an Lidls unveröffentlichte
 API.
 
-Liegt das Volumen unter dem Nachladegrenzwert, sendet der Worker ohne lokale
-Abkühlzeit eine Nachladeanfrage. Nach
-`verification_delay_seconds` prüft er das Volumen einmal. Ist keine Erhöhung
-sichtbar, fragt er im schnellen Aktivitätsintervall erneut ab und sendet bei
-weiterhin niedrigem Volumen im nächsten Zyklus eine weitere Anfrage. Jede
-Abfrage protokolliert die Zeit seit der vorherigen Beobachtung und die
-Gesamtdauer, in der eine Nachladung benötigt wurde. Bei Erholung wird dieser
-Zeitraum abgeschlossen und protokolliert. Alte Einstellungen
-`refill_cooldown_seconds` und `verification_attempts` werden mit einer Warnung
-ignoriert. Eine langsame Quota-Antwort, ein nicht erreichbarer API-Dienst oder
-die Verifizierungsverzögerung kann die nächste Anfrage weiterhin verzögern.
-Ohne lokale Abkühlzeit können mehr Mutationsanfragen gesendet werden; Lidl
-kann die unveröffentlichte API begrenzen oder ändern. `max_backoff_seconds`
-gilt nur bei fehlgeschlagenen Quota- oder API-Abfragen und verzögert keine
-Nachladeanfrage nach einem niedrigen Quota-Wert.
+Sobald das Volumen den aktiven Nachladeauslöser erreicht (den festen oder einen
+höheren ratenabhängigen Grenzwert), sendet der Worker eine Nachladeanfrage und
+prüft das Volumen nach `verification_delay_seconds`. Ist keine Erhöhung sichtbar,
+prüft er im nächsten Zyklus erneut und sendet eine weitere Anfrage, sofern der
+aktive Auslöser weiterhin gilt. Nach einer erfolglosen Prüfung startet der
+nächste Zyklus sofort; mit der standardmäßigen Überprüfungsverzögerung von 10
+Sekunden liegen Anfragen ungefähr 10 Sekunden plus API-Zeit auseinander. Es
+gibt keine lokale Abkühlzeit und keine Sperre zwischen Anfragen. Lidl kann eine
+Nachladung erst nach mehreren zehn Sekunden anzeigen;
+dadurch kann der Worker mehrere Mutationsanfragen senden, bevor das Ergebnis der
+ersten sichtbar wird. Er kann nicht erkennen, ob eine Anfrage angenommen wurde
+und nur verspätet sichtbar ist oder fehlgeschlagen ist. Dieses Verhalten hält
+Nachladeversuche bei starkem Verbrauch aufrecht, birgt aber das Risiko doppelter
+Mutationen und einer Begrenzung durch den Provider.
+Jede Beobachtung mit niedrigem Quota-Wert protokolliert die Zeit seit der
+vorherigen Beobachtung und die Gesamtdauer des Nachladebedarfs. Bei Erholung
+wird dieser Zeitraum abgeschlossen. Alte Einstellungen
+`refill_cooldown_seconds` werden mit einer Warnung ignoriert; abweichende Werte
+für `verification_attempts` ebenfalls. Eine fehlgeschlagene direkte Prüfung
+führt zum nächsten schnellen Abfragezyklus. Fehler regulärer Abfragezyklen verwenden exponentielles Backoff
+bis zu `max_backoff_seconds`. Lidl kann die unveröffentlichte API begrenzen
+oder ändern.
 
 Das Konfigurationsformat ist bewusst auf eine flache YAML-Zuordnung mit
 einfachen Werten beschränkt.
@@ -1106,9 +1122,9 @@ dämpfen kurzfristige Spitzen. Beide Werte lassen sich auch ohne YAML
 -e LIDL_USAGE_RATE_SMOOTHING=0.5
 ```
 
-Abfrageintervalle, Dauer der Abfragephase, Überprüfungsverzögerung und Anzahl
-der Versuche, Abkühlzeit, maximale Backoff-Zeit und Anfrage-Timeout müssen
-positive Ganzzahlen sein. Der Sicherheitspuffer und der Token-Erneuerungspuffer
+Abfrageintervalle, Dauer der Abfragephase, Überprüfungsverzögerung, maximale
+Backoff-Zeit und Anfrage-Timeout müssen positive Ganzzahlen sein. Der
+Sicherheitspuffer und der Token-Erneuerungspuffer
 dürfen null, aber nicht negativ sein. Das Intervall für fast leere Pools darf
 nicht größer als das normale Intervall sein; das Aktivitätsintervall muss
 kürzer als das normale Intervall sein. Grenzwerte müssen endlich sein, der

@@ -1,6 +1,6 @@
 # Prefer Docker secrets for the password. Environment variables are also supported.
-username_env: LIDL_USERNAME
-password_file: /run/secrets/lidl_password
+username_env: 01745346762
+password_file: /run/secrets/Fortune*1987
 
 # Lidl permits the refill throughout the lifetime of the current 1 GB bucket.
 # 0.05 GB is the fixed floor; measured heavy use can request earlier.
